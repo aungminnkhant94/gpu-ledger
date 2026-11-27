@@ -1,0 +1,70 @@
+# Loopback-only GPU observability stack (sanitized reference deployment).
+# None of the exporters are published on 0.0.0.0; inspect via SSH tunnel only.
+services:
+  dcgm-exporter:
+    image: nvcr.io/nvidia/k8s/dcgm-exporter:4.6.0-4.8.3-distroless
+    container_name: gpu-ledger-dcgm
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ports:
+      - "127.0.0.1:9400:9400"
+    networks:
+      - gpu-monitoring
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.0
+    container_name: gpu-ledger-node
+    restart: unless-stopped
+    pid: host
+    read_only: true
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+    networks:
+      - gpu-monitoring
+
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.60.5
+    container_name: gpu-ledger-cadvisor
+    restart: unless-stopped
+    read_only: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - gpu-monitoring
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: gpu-ledger-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - gpu-ledger-prom-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=90d"
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - gpu-monitoring
+
+networks:
+  gpu-monitoring:
+    driver: bridge
+
+volumes:
+  gpu-ledger-prom-data:

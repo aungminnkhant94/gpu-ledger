@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit and failure-mode tests (zero dependencies)
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Smoke-test deterministic 14-day demo and HTML report
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m gpu_ledger.cli demo --out /tmp/gpu-ledger-ci --days 14 --step-minutes 5 --seed 42
+          test -s /tmp/gpu-ledger-ci/analysis.json
+          test -s /tmp/gpu-ledger-ci/report.html

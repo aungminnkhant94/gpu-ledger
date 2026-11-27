@@ -1,0 +1,16 @@
+[Unit]
+Description=gpu-ledger Read-Only Container-to-GPU Attribution Collector
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -m gpu_ledger.cli collect --out /opt/gpu-monitoring/container-gpu --interval 60
+Environment=GPU_LEDGER_SALT=replace-with-local-random-salt
+Restart=always
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
