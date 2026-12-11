@@ -9,18 +9,20 @@ access, no listening ports, and fail-closed telemetry markers.
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import hmac
 import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Sequence, TextIO
 
 # Matches both cgroup v1 (/docker/<64hex>) and cgroup v2 (docker-<64hex>.scope),
 # plus containerd/cri-containerd scopes for Kubernetes/containerd hosts.
@@ -292,6 +294,10 @@ def poll_once(
     )
 
 
+class LowDiskSpaceError(RuntimeError):
+    """Raised when the target filesystem falls below the configured free-space guard."""
+
+
 def write_poll_result(
     result: PollResult,
     out_dir: Path,
@@ -301,7 +307,7 @@ def write_poll_result(
 ) -> None:
     """Persist one poll result into daily CSVs, enforcing the disk-space guard."""
     if not disk_checker(out_dir, min_free_mb):
-        raise RuntimeError(f"Disk space below {min_free_mb} MiB guard; refusing to write telemetry.")
+        raise LowDiskSpaceError(f"Disk space below {min_free_mb} MiB guard; refusing to write telemetry.")
     day = result.timestamp[:10]
     append_csv_rows(out_dir / f"gpu_status_{day}.csv", CSV_GPU_HEADER, result.gpu_rows)
     append_csv_rows(out_dir / f"container_gpu_{day}.csv", CSV_CONTAINER_HEADER, result.container_rows)
@@ -312,23 +318,42 @@ def run_daemon(
     out_dir: Path,
     *,
     interval_sec: int = 60,
+    timeout_sec: int = 25,
     salt: str = "gpu-ledger-local-salt",
     min_free_mb: int = 5000,
     max_iterations: int | None = None,
+    poll_fn: Callable[..., PollResult] = poll_once,
+    disk_checker: Callable[[Path, int], bool] = check_disk_guard,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    err_stream: TextIO | None = None,
 ) -> None:
     """Run the collector continuously (intended for systemd)."""
+    stream = err_stream if err_stream is not None else sys.stderr
     iterations = 0
     while max_iterations is None or iterations < max_iterations:
         started = time.monotonic()
-        result = poll_once(salt=salt)
+        result = poll_fn(salt=salt, timeout_sec=timeout_sec)
         try:
-            write_poll_result(result, out_dir, min_free_mb=min_free_mb)
+            write_poll_result(result, out_dir, min_free_mb=min_free_mb, disk_checker=disk_checker)
+        except LowDiskSpaceError as exc:
+            # Never touch the guarded filesystem when free space is below the threshold.
+            stream.write(f"{result.timestamp} write_skipped_low_disk: {exc}\n")
+            stream.flush()
         except Exception as exc:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            with (out_dir / "errors.log").open("a", encoding="utf-8") as handle:
-                handle.write(f"{result.timestamp} write_failed: {exc}\n")
+            is_enospc = isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+            if is_enospc or not disk_checker(out_dir, min_free_mb):
+                stream.write(f"{result.timestamp} write_failed_no_space: {exc}\n")
+                stream.flush()
+            else:
+                try:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    with (out_dir / "errors.log").open("a", encoding="utf-8") as handle:
+                        handle.write(f"{result.timestamp} write_failed: {exc}\n")
+                except OSError as log_exc:
+                    stream.write(f"{result.timestamp} write_failed: {exc} (errors.log unavailable: {log_exc})\n")
+                    stream.flush()
         iterations += 1
         if max_iterations is not None and iterations >= max_iterations:
             break
         elapsed = time.monotonic() - started
-        time.sleep(max(1.0, interval_sec - elapsed))
+        sleep_fn(max(1.0, interval_sec - elapsed))

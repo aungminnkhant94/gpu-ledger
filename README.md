@@ -40,7 +40,7 @@ Linux GPU Host (A100 / A6000 / H100)
               ▼
       gpu-ledger analyze / report
         ├── 4-state partition: COMPUTE_ACTIVE | IDLE_PARKED | OBSERVED_FREE | MISSING_TELEMETRY
-        ├── P50 / P90 free VRAM headroom per GPU
+        ├── P50 / P10 free VRAM headroom per GPU (median & worst decile)
         └── Self-contained interactive HTML report (zero CDN deps)
 ```
 
@@ -54,7 +54,7 @@ Optional loopback-only Prometheus + NVIDIA DCGM Exporter + Node Exporter + cAdvi
 git clone https://github.com/aungminnkhant94/gpu-ledger.git
 cd gpu-ledger
 
-# 1. Run the verification suite (10 unit + failure-mode tests, stdlib unittest)
+# 1. Run the verification suite (14 unit + failure-mode tests, stdlib unittest)
 PYTHONPATH=src python -m unittest discover -s tests -p "test_*.py" -v
 
 # 2. Run the deterministic 14-day A100 + dual-A6000 cluster simulation & render HTML report
@@ -68,6 +68,8 @@ Open `demo_output/report.html` in any browser.
 ```bash
 pip install -e .
 gpu-ledger collect --once --dry-run --salt "$GPU_LEDGER_SALT"
+# Analyze 60-second collector output at native resolution with --step-minutes 1
+gpu-ledger analyze /opt/gpu-monitoring/container-gpu --step-minutes 1
 # For systemd deployment, see deploy/gpu-ledger.service
 ```
 

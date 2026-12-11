@@ -70,7 +70,7 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
     cfg = config or AnalysisConfig()
     step_sec = cfg.step_minutes * 60
 
-    hb_by_bucket: dict[int, dict[str, str]] = {}
+    hb_by_bucket: dict[int, tuple[datetime, str, dict[str, str]]] = {}
     hb_tz = None
     for path in sorted(data_dir.glob("heartbeat_*.csv")):
         with path.open("r", encoding="utf-8", newline="") as handle:
@@ -78,16 +78,23 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
                 ts = row.get("timestamp", "").strip()
                 if not ts:
                     continue
+                dt = datetime.fromisoformat(ts)
                 if hb_tz is None:
-                    hb_tz = datetime.fromisoformat(ts).tzinfo
+                    hb_tz = dt.tzinfo
                 b = _bucket_epoch(ts, cfg.step_minutes)
-                hb_by_bucket[b] = row
+                prev = hb_by_bucket.get(b)
+                if prev is None or dt >= prev[0]:
+                    hb_by_bucket[b] = (dt, ts, row)
 
     if not hb_by_bucket:
         raise ValueError(f"No heartbeat_*.csv telemetry found in {data_dir}")
 
+    # Key GPU and container rows by exact poll timestamp so coarser analysis
+    # buckets (e.g., 5-min grid over 60-sec polls) always inspect one coherent
+    # snapshot instead of stacking multiple container polls into a single bucket.
     gpu_meta: dict[str, dict[str, Any]] = {}
-    gpu_samples: dict[tuple[str, int], dict[str, float]] = {}
+    gpu_meta_dt: dict[str, datetime] = {}
+    gpu_samples: dict[tuple[str, str], dict[str, float]] = {}
     for path in sorted(data_dir.glob("gpu_status_*.csv")):
         with path.open("r", encoding="utf-8", newline="") as handle:
             for row in csv.DictReader(handle):
@@ -95,24 +102,26 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
                 gidx = row.get("gpu_index", "").strip()
                 if not ts or not gidx:
                     continue
-                b = _bucket_epoch(ts, cfg.step_minutes)
+                dt = datetime.fromisoformat(ts)
                 cap = float(row.get("mem_total_mib") or 0.0)
                 model = row.get("gpu_model", "Unknown GPU").strip()
-                gpu_meta[gidx] = {
-                    "gpu_index": gidx,
-                    "gpu_uuid": row.get("gpu_uuid", "").strip(),
-                    "gpu_model": model,
-                    "mem_total_mib": cap,
-                    "hourly_rate_usd": _infer_hourly_rate(model),
-                }
-                gpu_samples[(gidx, b)] = {
+                if gidx not in gpu_meta_dt or dt >= gpu_meta_dt[gidx]:
+                    gpu_meta_dt[gidx] = dt
+                    gpu_meta[gidx] = {
+                        "gpu_index": gidx,
+                        "gpu_uuid": row.get("gpu_uuid", "").strip(),
+                        "gpu_model": model,
+                        "mem_total_mib": cap,
+                        "hourly_rate_usd": _infer_hourly_rate(model),
+                    }
+                gpu_samples[(gidx, ts)] = {
                     "util_pct": float(row["util_pct"]) if row.get("util_pct") not in ("", None) else -1.0,
                     "mem_used_mib": float(row["mem_used_mib"]) if row.get("mem_used_mib") not in ("", None) else 0.0,
                     "temp_c": float(row["temp_c"]) if row.get("temp_c") not in ("", None) else 0.0,
                     "power_w": float(row["power_w"]) if row.get("power_w") not in ("", None) else 0.0,
                 }
 
-    cont_samples: dict[tuple[str, int], list[tuple[str, float, int]]] = defaultdict(list)
+    cont_samples: dict[tuple[str, str], dict[str, tuple[float, int]]] = defaultdict(dict)
     for path in sorted(data_dir.glob("container_gpu_*.csv")):
         with path.open("r", encoding="utf-8", newline="") as handle:
             for row in csv.DictReader(handle):
@@ -121,10 +130,9 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
                 alias = (row.get("workload_alias") or row.get("container_id_short") or "UNKNOWN").strip()
                 if not ts or not gidx:
                     continue
-                b = _bucket_epoch(ts, cfg.step_minutes)
                 vram = float(row.get("vram_mib") or 0.0)
                 procs = int(float(row.get("process_count") or 0))
-                cont_samples[(gidx, b)].append((alias, vram, procs))
+                cont_samples[(gidx, ts)][alias] = (vram, procs)
 
     min_bucket = min(hb_by_bucket)
     max_bucket = max(hb_by_bucket)
@@ -138,11 +146,11 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
     missing_heartbeats = 0
 
     for b in all_buckets:
-        hb = hb_by_bucket.get(b)
-        if hb is None:
+        hb_entry = hb_by_bucket.get(b)
+        if hb_entry is None:
             missing_heartbeats += 1
         else:
-            st = hb.get("poll_status", "ok")
+            st = hb_entry[2].get("poll_status", "ok")
             if st == "ok":
                 ok_heartbeats += 1
             elif st == "partial_error":
@@ -200,9 +208,12 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
             dt = datetime.fromtimestamp(b, tz=hb_tz)
             day_str = dt.strftime("%Y-%m-%d")
             cal_key = f"{dt.weekday()}-{dt.hour}"
-            hb = hb_by_bucket.get(b)
-            sample = gpu_samples.get((gidx, b))
-            procs = cont_samples.get((gidx, b), [])
+            hb_entry = hb_by_bucket.get(b)
+            hb_ts = hb_entry[1] if hb_entry is not None else None
+            hb = hb_entry[2] if hb_entry is not None else None
+            sample = gpu_samples.get((gidx, hb_ts)) if hb_ts is not None else None
+            proc_map = cont_samples.get((gidx, hb_ts), {}) if hb_ts is not None else {}
+            procs = [(alias, vram, nprocs) for alias, (vram, nprocs) in proc_map.items()]
 
             naive_total_buckets += 1
 
@@ -241,17 +252,21 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
                 counts["IDLE_PARKED"] += 1
                 ledger_idle_parked_buckets += 1
                 daily_trend[day_str]["idle_parked_h"] += hours_per_bucket
-                total_waste_usd += hours_per_bucket * rate
+                bucket_waste_usd = hours_per_bucket * rate
+                total_waste_usd += bucket_waste_usd
                 # Naive util-only monitor sees util < 5% and calls the GPU "free"!
                 naive_free_buckets += 1
-                for alias, vram_mib, _ in procs:
-                    if vram_mib >= cfg.parked_vram_mib:
-                        ws = workload_stats[alias]
-                        ws["workload_alias"] = alias
-                        ws["idle_parked_hours"] += hours_per_bucket
-                        ws["peak_vram_gib"] = max(ws["peak_vram_gib"], round(vram_mib / 1024.0, 1))
-                        ws["gpus_touched"].add(gidx)
-                        ws["estimated_waste_usd"] += hours_per_bucket * rate
+                parked_procs = [(alias, vram_mib) for alias, vram_mib, _ in procs if vram_mib >= cfg.parked_vram_mib]
+                total_parked_vram = sum(vram_mib for _, vram_mib in parked_procs)
+                for alias, vram_mib in parked_procs:
+                    share = (vram_mib / total_parked_vram) if total_parked_vram > 0 else (1.0 / len(parked_procs))
+                    ws = workload_stats[alias]
+                    ws["workload_alias"] = alias
+                    ws["idle_parked_hours"] += hours_per_bucket
+                    ws["peak_vram_gib"] = max(ws["peak_vram_gib"], round(vram_mib / 1024.0, 1))
+                    ws["gpus_touched"].add(gidx)
+                    # Split the idle GPU's hourly cost by parked VRAM share so co-resident containers are never double-billed.
+                    ws["estimated_waste_usd"] += bucket_waste_usd * share
             else:
                 counts["OBSERVED_FREE"] += 1
                 ledger_free_buckets += 1
@@ -260,9 +275,9 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
                 naive_free_buckets += 1
 
         obs_total = counts["COMPUTE_ACTIVE"] + counts["IDLE_PARKED"] + counts["OBSERVED_FREE"]
-        sorted_vram = sorted(vram_used_list)
-        p50_used = _percentile(sorted_vram, 0.50)
-        p90_used = _percentile(sorted_vram, 0.90)
+        sorted_free = sorted(max(0.0, cap_mib - used) for used in vram_used_list)
+        p50_free = _percentile(sorted_free, 0.50)
+        p10_free = _percentile(sorted_free, 0.10)
 
         per_gpu_summary.append({
             "gpu_index": gidx,
@@ -277,8 +292,8 @@ def analyze_directory(data_dir: Path, config: AnalysisConfig | None = None) -> d
             "true_free_pct_of_observed": round(100.0 * counts["OBSERVED_FREE"] / obs_total, 1) if obs_total else None,
             "idle_parked_pct_of_observed": round(100.0 * counts["IDLE_PARKED"] / obs_total, 1) if obs_total else None,
             "avg_util_pct_observed": round(sum(util_observed_list) / len(util_observed_list), 1) if util_observed_list else None,
-            "p50_free_vram_gib": round((cap_mib - p50_used) / 1024.0, 1) if p50_used is not None else None,
-            "p90_free_vram_gib": round((cap_mib - p90_used) / 1024.0, 1) if p90_used is not None else None,
+            "p50_free_vram_gib": round(p50_free / 1024.0, 1) if p50_free is not None else None,
+            "p10_free_vram_gib": round(p10_free / 1024.0, 1) if p10_free is not None else None,
             "peak_temp_c": round(max(temp_list), 1) if temp_list else None,
             "avg_power_w": round(sum(power_list) / len(power_list), 1) if power_list else None,
             "estimated_waste_usd": round(counts["IDLE_PARKED"] * hours_per_bucket * rate, 2),

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import errno
+import io
 import json
 import os
 import tempfile
@@ -13,10 +15,12 @@ from unittest import mock
 from gpu_ledger.analyzer import AnalysisConfig, analyze_directory
 from gpu_ledger.cli import build_parser, main as cli_main
 from gpu_ledger.collector import (
+    LowDiskSpaceError,
     parse_container_id,
     poll_once,
     pseudonymize_container,
     read_pid_container,
+    run_daemon,
     write_poll_result,
 )
 
@@ -121,9 +125,51 @@ class TestFailClosedCollector(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
-            with self.assertRaisesRegex(RuntimeError, "Disk space below"):
+            with self.assertRaisesRegex(LowDiskSpaceError, "Disk space below"):
                 write_poll_result(res, out_dir, min_free_mb=5000, disk_checker=lambda _p, _m: False)
             self.assertEqual(list(out_dir.glob("*.csv")), [])
+
+    def test_run_daemon_does_not_write_errors_log_when_disk_low(self) -> None:
+        sample = poll_once(
+            smi_runner=lambda _a, _t: (_ for _ in ()).throw(RuntimeError("boom")),
+            timestamp="2026-11-10T10:15:00+08:00",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "telemetry"
+            err = io.StringIO()
+            run_daemon(
+                out_dir,
+                interval_sec=60,
+                timeout_sec=12,
+                min_free_mb=5000,
+                max_iterations=2,
+                poll_fn=lambda **_kw: sample,
+                disk_checker=lambda _p, _m: False,
+                sleep_fn=lambda _s: None,
+                err_stream=err,
+            )
+            self.assertFalse(out_dir.exists())
+            self.assertIn("write_skipped_low_disk", err.getvalue())
+
+    def test_run_daemon_does_not_write_errors_log_on_enospc(self) -> None:
+        sample = poll_once(
+            smi_runner=lambda _a, _t: (_ for _ in ()).throw(RuntimeError("boom")),
+            timestamp="2026-11-10T10:16:00+08:00",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            err = io.StringIO()
+            with mock.patch("gpu_ledger.collector.write_poll_result", side_effect=OSError(errno.ENOSPC, "No space left")):
+                run_daemon(
+                    out_dir,
+                    max_iterations=1,
+                    poll_fn=lambda **_kw: sample,
+                    disk_checker=lambda _p, _m: True,
+                    sleep_fn=lambda _s: None,
+                    err_stream=err,
+                )
+            self.assertFalse((out_dir / "errors.log").exists())
+            self.assertIn("write_failed_no_space", err.getvalue())
 
 
 class TestEvidenceAnalyzerAndDemo(unittest.TestCase):
@@ -181,8 +227,78 @@ class TestEvidenceAnalyzerAndDemo(unittest.TestCase):
 
             self.assertIn("gpu-ledger — Multi-GPU Evidence Report", report_html)
             self.assertIn("Naive Util-Only Monitor", report_html)
+            self.assertIn("Free VRAM (P50/P10)", report_html)
+            self.assertNotIn("p90_free_vram_gib", analysis["per_gpu"][0])
+            self.assertIn("p10_free_vram_gib", analysis["per_gpu"][0])
             self.assertNotIn("a" * 64, report_html)
             self.assertNotIn("c" * 64, report_html)
+
+    def test_analyzer_uses_single_snapshot_per_bucket_for_60s_polls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            day = "2026-11-10"
+            with (d / f"heartbeat_{day}.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["timestamp", "poll_status", "gpu_count", "active_container_gpu_pairs", "active_gpu_processes", "error_reason"])
+                for minute in range(5):
+                    w.writerow([f"2026-11-10T00:0{minute}:00+08:00", "ok", 1, 1, 1, ""])
+            with (d / f"gpu_status_{day}.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["timestamp", "gpu_index", "gpu_uuid", "gpu_model", "util_pct", "mem_used_mib", "mem_total_mib", "temp_c", "power_w"])
+                for minute in range(5):
+                    w.writerow([f"2026-11-10T00:0{minute}:00+08:00", "0", "GPU-0", "NVIDIA A100-SXM4-80GB", 1.0, 32768.0, 81920.0, 36.0, 55.0])
+            with (d / f"container_gpu_{day}.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["timestamp", "workload_alias", "gpu_index", "gpu_uuid", "gpu_model", "vram_mib", "process_count"])
+                for minute in range(5):
+                    w.writerow([f"2026-11-10T00:0{minute}:00+08:00", "W-ZOMBIE", "0", "GPU-0", "NVIDIA A100-SXM4-80GB", 32768.0, 1])
+
+            analysis = analyze_directory(d, AnalysisConfig(step_minutes=5))
+            self.assertEqual(len(analysis["workloads"]), 1)
+            wl = analysis["workloads"][0]
+            self.assertEqual(wl["idle_parked_hours"], 0.1)  # 5 min = 0.083h -> 0.1h, not 5x (0.4h)
+            self.assertEqual(wl["estimated_waste_usd"], analysis["cluster_totals"]["estimated_idle_waste_usd"])
+
+    def test_analyzer_splits_shared_idle_gpu_cost_and_reports_p10_free_vram(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            day = "2026-11-10"
+            # 10 one-hour slots on a 100 GiB A100 ($1.89/hr):
+            # slot 0..8: 90 GiB free (10 GiB parked split 75/25 between W-BIG and W-SMALL)
+            # slot 9: 0 GiB free (100 GiB active compute)
+            cap = 100.0 * 1024.0
+            with (d / f"heartbeat_{day}.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["timestamp", "poll_status", "gpu_count", "active_container_gpu_pairs", "active_gpu_processes", "error_reason"])
+                for hr in range(10):
+                    w.writerow([f"2026-11-10T{hr:02d}:00:00+08:00", "ok", 1, 2 if hr < 9 else 1, 2 if hr < 9 else 1, ""])
+            with (d / f"gpu_status_{day}.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["timestamp", "gpu_index", "gpu_uuid", "gpu_model", "util_pct", "mem_used_mib", "mem_total_mib", "temp_c", "power_w"])
+                for hr in range(10):
+                    if hr < 9:
+                        w.writerow([f"2026-11-10T{hr:02d}:00:00+08:00", "0", "GPU-0", "NVIDIA A100-SXM4-80GB", 1.0, (hr + 1) * 10.0 * 1024.0, cap, 36.0, 55.0])
+                    else:
+                        w.writerow([f"2026-11-10T{hr:02d}:00:00+08:00", "0", "GPU-0", "NVIDIA A100-SXM4-80GB", 85.0, cap, cap, 68.0, 290.0])
+            with (d / f"container_gpu_{day}.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["timestamp", "workload_alias", "gpu_index", "gpu_uuid", "gpu_model", "vram_mib", "process_count"])
+                for hr in range(9):
+                    w.writerow([f"2026-11-10T{hr:02d}:00:00+08:00", "W-BIG", "0", "GPU-0", "NVIDIA A100-SXM4-80GB", 3072.0, 1])
+                    w.writerow([f"2026-11-10T{hr:02d}:00:00+08:00", "W-SMALL", "0", "GPU-0", "NVIDIA A100-SXM4-80GB", 1024.0, 1])
+
+            analysis = analyze_directory(d, AnalysisConfig(step_minutes=60))
+            by_alias = {w["workload_alias"]: w for w in analysis["workloads"]}
+            cluster_waste = analysis["cluster_totals"]["estimated_idle_waste_usd"]
+            self.assertAlmostEqual(cluster_waste, round(9 * 1.89, 2), places=2)
+            self.assertAlmostEqual(by_alias["W-BIG"]["estimated_waste_usd"] + by_alias["W-SMALL"]["estimated_waste_usd"], cluster_waste, places=1)
+            self.assertAlmostEqual(by_alias["W-BIG"]["estimated_waste_usd"], round(9 * 1.89 * 0.75, 2), places=2)
+            self.assertAlmostEqual(by_alias["W-SMALL"]["estimated_waste_usd"], round(9 * 1.89 * 0.25, 2), places=2)
+
+            gpu0 = analysis["per_gpu"][0]
+            # Free GiB sorted: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90] -> p10 is 10.0 (low-water mark), p50 is 40.0/50.0.
+            self.assertEqual(gpu0["p10_free_vram_gib"], 10.0)
+            self.assertEqual(gpu0["p50_free_vram_gib"], 40.0)
 
 
 if __name__ == "__main__":

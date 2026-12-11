@@ -28,7 +28,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
             "error_reason": result.error_reason,
         }, indent=2))
         return 0 if result.poll_status == "ok" else 2
-    run_daemon(out_dir, interval_sec=args.interval, salt=args.salt, min_free_mb=args.min_free_mb)
+    run_daemon(out_dir, interval_sec=args.interval, timeout_sec=args.timeout, salt=args.salt, min_free_mb=args.min_free_mb)
     return 0
 
 
